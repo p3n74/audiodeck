@@ -22,6 +22,14 @@ data class AppSession(
     val muted: Boolean,
 )
 
+data class InputDevice(
+    val id: String,
+    val name: String,
+    val isDefault: Boolean,
+    val volume: Int,
+    val muted: Boolean,
+)
+
 sealed interface DeckUi {
     data object Scanning : DeckUi
 
@@ -36,6 +44,8 @@ sealed interface DeckUi {
         val rttMs: Long?,
         val devices: List<OutputDevice>,
         val sessions: List<AppSession>,
+        val inputs: List<InputDevice>,
+        val captures: List<AppSession>,
     ) : DeckUi
 }
 
@@ -44,7 +54,12 @@ object DeckHub {
 
     @Volatile var choose: (FoundHost) -> Unit = {}
     @Volatile var forget: () -> Unit = {}
-    @Volatile var setVolume: (String, Int) -> Unit = { _, _ -> }
-    @Volatile var setMute: (String, Boolean) -> Unit = { _, _ -> }
+    @Volatile var setVolume: (String, Int, String) -> Unit = { _, _, _ -> }
+    @Volatile var setMute: (String, Boolean, String) -> Unit = { _, _, _ -> }
     @Volatile var setDevice: (String) -> Unit = {}
+    @Volatile var setInput: (String) -> Unit = {}
+    @Volatile var setInputVolume: (String, Int) -> Unit = { _, _ -> }
+    @Volatile var setInputMute: (String, Boolean) -> Unit = { _, _ -> }
+    @Volatile var setCaptureVolume: (String, Int) -> Unit = { _, _ -> }
+    @Volatile var setCaptureMute: (String, Boolean) -> Unit = { _, _ -> }
 }

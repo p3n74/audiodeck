@@ -1,16 +1,22 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace AudioDeck;
 
 internal sealed class LinkServer
 {
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(6);
+
     private readonly string _hostId;
     private readonly PairStore _pairs;
     private readonly AudioControl _audio;
     private readonly object _gate = new();
-    private readonly SemaphoreSlim _send = new(1, 1);
+    private readonly Channel<Inbound> _inbox = Channel.CreateUnbounded<Inbound>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<Action> _audioJobs = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly SemaphoreSlim _publish = new(1, 1);
     private LiveSocket? _live;
     private DateTime _lastInboundUtc = DateTime.UtcNow;
 
@@ -30,8 +36,11 @@ internal sealed class LinkServer
         app.UseWebSockets();
         app.Map(Protocol.SocketPath, HandleAsync);
 
-        using var ticker = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        var ticking = TickAsync(ticker, ct);
+        var watchdog = WatchAsync(ct);
+        var ping = PingAsync(ct);
+        var state = StateLoopAsync(ct);
+        var dispatch = DispatchAsync(ct);
+        var audio = AudioLoopAsync(ct);
         await app.StartAsync(ct);
         Log.Info("listening on tcp " + Protocol.TcpPort);
         try
@@ -44,35 +53,109 @@ internal sealed class LinkServer
         }
         finally
         {
+            _inbox.Writer.TryComplete();
+            _audioJobs.Writer.TryComplete();
             await app.StopAsync(CancellationToken.None);
-            await ticking;
+            await Task.WhenAll(watchdog, ping, state, dispatch, audio);
         }
     }
 
-    private async Task TickAsync(PeriodicTimer ticker, CancellationToken ct)
+    private async Task WatchAsync(CancellationToken ct)
     {
-        var second = 0;
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         try
         {
-            while (await ticker.WaitForNextTickAsync(ct))
+            while (await timer.WaitForNextTickAsync(ct))
             {
                 LiveSocket? live;
+                var timedOut = false;
                 lock (_gate)
+                {
                     live = _live;
-                if (live == null || !live.Greeted)
-                    continue;
-                if (DateTime.UtcNow - _lastInboundUtc > TimeSpan.FromSeconds(6))
-                {
+                    timedOut = live != null
+                        && live.Greeted
+                        && DateTime.UtcNow - _lastInboundUtc > SilenceLimit;
+                }
+                if (timedOut && live != null && live.Close())
                     Log.Info("link timed out");
-                    live.Close();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutdown
+        }
+    }
+
+    private async Task PingAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                var live = Current();
+                if (live == null)
                     continue;
-                }
-                second++;
-                if (second % 2 == 0)
+                await SendAsync(live, new { v = Protocol.Version, type = "ping", t = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutdown
+        }
+    }
+
+    private async Task StateLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+                await PublishStateAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // shutdown
+        }
+    }
+
+    private async Task DispatchAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var message in _inbox.Reader.ReadAllAsync(ct))
+            {
+                try
                 {
-                    await SendAsync(live, new { v = Protocol.Version, type = "ping", t = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                    await DispatchOneAsync(message);
                 }
-                await SendStateAsync(live);
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Log.Error("dispatch", ex);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutdown
+        }
+    }
+
+    private async Task AudioLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var apply in _audioJobs.Reader.ReadAllAsync(ct))
+            {
+                try
+                {
+                    apply();
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("audio command", ex);
+                }
+                await PublishStateAsync(ct);
             }
         }
         catch (OperationCanceledException)
@@ -95,7 +178,7 @@ internal sealed class LinkServer
         using var message = new MemoryStream();
         try
         {
-            while (socket.State == WebSocketState.Open)
+            while (socket.State == WebSocketState.Open && !live.IsClosed)
             {
                 message.SetLength(0);
                 WebSocketReceiveResult result;
@@ -111,7 +194,15 @@ internal sealed class LinkServer
                 while (!result.EndOfMessage);
 
                 var text = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
-                await OnMessageAsync(live, text);
+                if (!TryParse(text, live, out var inbound))
+                    continue;
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_live, live))
+                        _lastInboundUtc = DateTime.UtcNow;
+                }
+                if (!_inbox.Writer.TryWrite(inbound))
+                    return;
             }
         }
         catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException)
@@ -129,77 +220,67 @@ internal sealed class LinkServer
         }
     }
 
-    private async Task OnMessageAsync(LiveSocket live, string text)
+    private async Task DispatchOneAsync(Inbound message)
     {
-        JsonDocument doc;
-        try
+        var live = message.Live;
+        if (!live.Greeted)
         {
-            doc = JsonDocument.Parse(text);
-        }
-        catch
-        {
+            if (message.Type == "hello")
+                await GreetAsync(live, message);
             return;
         }
-        using (doc)
+        if (!IsCurrent(live))
+            return;
+
+        switch (message.Type)
         {
-            lock (_gate)
-            {
-                if (ReferenceEquals(_live, live))
-                    _lastInboundUtc = DateTime.UtcNow;
-            }
-
-            var type = Protocol.TypeOf(doc.RootElement);
-            if (!live.Greeted)
-            {
-                if (type == "hello")
-                    await GreetAsync(live, doc.RootElement);
-                return;
-            }
-
-            switch (type)
-            {
-                case "ping":
-                    await SendAsync(live, new
-                    {
-                        v = Protocol.Version,
-                        type = "pong",
-                        t = doc.RootElement.TryGetProperty("t", out var stamp) && stamp.TryGetInt64(out var t) ? t : 0
-                    });
-                    break;
-                case "pong":
-                    break;
-                case "forget":
-                    _pairs.Forget();
-                    live.Close();
-                    break;
-                case "set_volume":
-                    _audio.SetVolume(
-                        Protocol.StringOf(doc.RootElement, "sessionId"),
-                        doc.RootElement.TryGetProperty("volume", out var volume) && volume.TryGetInt32(out var level) ? level : 0);
-                    break;
-                case "set_mute":
-                    _audio.SetMute(
-                        Protocol.StringOf(doc.RootElement, "sessionId"),
-                        doc.RootElement.TryGetProperty("muted", out var muted) && muted.ValueKind == JsonValueKind.True);
-                    break;
-                case "set_device":
-                    _audio.SetDevice(Protocol.StringOf(doc.RootElement, "deviceId"));
-                    break;
-            }
+            case "ping":
+                await SendAsync(live, new { v = Protocol.Version, type = "pong", t = message.Stamp });
+                break;
+            case "pong":
+                break;
+            case "forget":
+                _pairs.Forget();
+                await SendAsync(live, new { v = Protocol.Version, type = "forget_ok" });
+                live.Close();
+                break;
+            case "set_volume":
+                EnqueueAudio(() => _audio.SetVolume(message.SessionId, message.Volume, message.DeviceId));
+                break;
+            case "set_mute":
+                EnqueueAudio(() => _audio.SetMute(message.SessionId, message.Muted, message.DeviceId));
+                break;
+            case "set_device":
+                EnqueueAudio(() => _audio.SetDevice(message.DeviceId));
+                break;
+            case "set_input":
+                EnqueueAudio(() => _audio.SetInputDevice(message.DeviceId));
+                break;
+            case "set_input_volume":
+                EnqueueAudio(() => _audio.SetInputVolume(message.DeviceId, message.Volume));
+                break;
+            case "set_input_mute":
+                EnqueueAudio(() => _audio.SetInputMute(message.DeviceId, message.Muted));
+                break;
+            case "set_capture_volume":
+                EnqueueAudio(() => _audio.SetCaptureVolume(message.SessionId, message.Volume));
+                break;
+            case "set_capture_mute":
+                EnqueueAudio(() => _audio.SetCaptureMute(message.SessionId, message.Muted));
+                break;
         }
     }
 
-    private async Task GreetAsync(LiveSocket live, JsonElement hello)
+    private async Task GreetAsync(LiveSocket live, Inbound hello)
     {
-        var deviceId = Protocol.StringOf(hello, "deviceId");
-        var token = Protocol.StringOf(hello, "token");
+        var deviceId = hello.DeviceId;
         if (string.IsNullOrWhiteSpace(deviceId))
         {
             await DenyAsync(live, "device");
             return;
         }
 
-        var (accepted, pair) = _pairs.Accept(deviceId, token);
+        var (accepted, pair) = _pairs.Accept(deviceId, hello.Token);
         if (!accepted || pair == null)
         {
             await DenyAsync(live, "paired");
@@ -212,12 +293,11 @@ internal sealed class LinkServer
             previous = _live;
             _live = live;
             _lastInboundUtc = DateTime.UtcNow;
-            live.Greeted = true;
         }
         if (previous != null && !ReferenceEquals(previous, live))
             previous.Close();
 
-        await SendAsync(live, new
+        var sent = await SendAsync(live, new
         {
             v = Protocol.Version,
             type = "hello_ok",
@@ -225,7 +305,20 @@ internal sealed class LinkServer
             hostId = _hostId,
             name = Environment.MachineName
         });
-        await SendStateAsync(live);
+        if (!sent)
+        {
+            live.Close();
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_live, live))
+                return;
+            live.Greeted = true;
+            _lastInboundUtc = DateTime.UtcNow;
+        }
+        EnqueueAudio(() => { });
         Log.Info("link up for " + deviceId);
     }
 
@@ -236,54 +329,208 @@ internal sealed class LinkServer
         Log.Info("hello denied: " + reason);
     }
 
-    private async Task SendStateAsync(LiveSocket live)
+    private void EnqueueAudio(Action apply)
     {
-        AudioSnapshot snapshot;
-        try
-        {
-            snapshot = _audio.Snapshot();
-        }
-        catch (Exception ex)
-        {
-            Log.Error("snapshot", ex);
-            return;
-        }
-        await SendAsync(live, new
-        {
-            v = Protocol.Version,
-            type = "state",
-            devices = snapshot.Devices,
-            sessions = snapshot.Sessions
-        });
+        if (!_audioJobs.Writer.TryWrite(apply))
+            Log.Info("audio queue closed");
     }
 
-    private async Task SendAsync(LiveSocket live, object body)
+    private async Task PublishStateAsync(CancellationToken ct)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(body, Protocol.Json);
-        await _send.WaitAsync();
+        await _publish.WaitAsync(ct);
         try
         {
-            if (live.Socket.State != WebSocketState.Open)
+            var live = Current();
+            if (live == null)
                 return;
-            await live.Socket.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
-        }
-        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException)
-        {
-            Log.Info("send failed: " + ex.Message);
+
+            AudioSnapshot snapshot;
+            try
+            {
+                snapshot = _audio.Snapshot();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("snapshot", ex);
+                return;
+            }
+
+            if (snapshot.Epoch != _audio.Epoch)
+                return;
+            if (!ReferenceEquals(Current(), live))
+                return;
+
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                v = Protocol.Version,
+                type = "state",
+                devices = snapshot.Devices,
+                sessions = snapshot.Sessions,
+                inputs = snapshot.Inputs,
+                captures = snapshot.Captures
+            }, Protocol.Json);
+            lock (live.StateGate)
+            {
+                if (SameBytes(live.LastState, bytes))
+                    return;
+            }
+            if (snapshot.Epoch != _audio.Epoch || !ReferenceEquals(Current(), live))
+                return;
+            if (!await SendBytesAsync(live, bytes))
+                return;
+            lock (live.StateGate)
+                live.LastState = bytes;
         }
         finally
         {
-            _send.Release();
+            _publish.Release();
         }
     }
 
+    private async Task<bool> SendAsync(LiveSocket live, object body)
+    {
+        byte[] bytes;
+        try
+        {
+            bytes = JsonSerializer.SerializeToUtf8Bytes(body, Protocol.Json);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("encode", ex);
+            return false;
+        }
+        return await SendBytesAsync(live, bytes);
+    }
+
+    private async Task<bool> SendBytesAsync(LiveSocket live, byte[] bytes)
+    {
+        if (live.IsClosed)
+            return false;
+
+        var acquired = false;
+        try
+        {
+            acquired = await live.SendLock.WaitAsync(SendTimeout);
+            if (!acquired)
+            {
+                Log.Info("send lock timed out");
+                live.Close();
+                return false;
+            }
+            if (live.IsClosed || live.Socket.State != WebSocketState.Open)
+                return false;
+
+            var send = live.Socket.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
+            ObserveEventually(send);
+            using var budget = new CancellationTokenSource();
+            var delay = Task.Delay(SendTimeout, budget.Token);
+            ObserveEventually(delay);
+            var finished = await Task.WhenAny(send, delay);
+            budget.Cancel();
+            if (finished != send)
+            {
+                Log.Info("send timed out");
+                live.Close();
+                return false;
+            }
+            await send;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (!live.IsClosed)
+                Log.Info("send failed: " + ex.Message);
+            live.Close();
+            return false;
+        }
+        finally
+        {
+            if (acquired)
+                live.SendLock.Release();
+        }
+    }
+
+    private static void ObserveEventually(Task send)
+    {
+        _ = send.ContinueWith(
+            static task => { _ = task.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private LiveSocket? Current()
+    {
+        lock (_gate)
+        {
+            var live = _live;
+            return live != null && live.Greeted && !live.IsClosed ? live : null;
+        }
+    }
+
+    private bool IsCurrent(LiveSocket live)
+    {
+        lock (_gate)
+            return ReferenceEquals(_live, live) && live.Greeted && !live.IsClosed;
+    }
+
+    private static bool SameBytes(byte[]? previous, byte[] next) =>
+        previous != null && previous.AsSpan().SequenceEqual(next);
+
+    private static bool TryParse(string text, LiveSocket live, out Inbound inbound)
+    {
+        inbound = null!;
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var volume = 0;
+            if (root.TryGetProperty("volume", out var volumeValue) && volumeValue.TryGetInt32(out var level))
+                volume = level;
+            var muted = root.TryGetProperty("muted", out var mutedValue) && mutedValue.ValueKind == JsonValueKind.True;
+            var stamp = root.TryGetProperty("t", out var stampValue) && stampValue.TryGetInt64(out var t) ? t : 0L;
+            inbound = new Inbound(
+                live,
+                Protocol.TypeOf(root),
+                Protocol.StringOf(root, "sessionId"),
+                Protocol.StringOf(root, "deviceId"),
+                Protocol.StringOf(root, "token"),
+                volume,
+                muted,
+                stamp);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private sealed record Inbound(
+        LiveSocket Live,
+        string Type,
+        string SessionId,
+        string DeviceId,
+        string Token,
+        int Volume,
+        bool Muted,
+        long Stamp);
+
     private sealed class LiveSocket(WebSocket socket)
     {
+        private int _closed;
+
         public WebSocket Socket { get; } = socket;
         public bool Greeted { get; set; }
+        public byte[]? LastState { get; set; }
+        public object StateGate { get; } = new();
+        public SemaphoreSlim SendLock { get; } = new(1, 1);
+        public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
-        public void Close()
+        public bool Close()
         {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+                return false;
             try
             {
                 Socket.Abort();
@@ -292,6 +539,7 @@ internal sealed class LinkServer
             {
                 // already closed
             }
+            return true;
         }
     }
 }

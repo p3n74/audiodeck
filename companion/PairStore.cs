@@ -84,8 +84,13 @@ internal sealed class PairStore
                 Log.Info("paired pad " + deviceId);
                 return (true, created);
             }
-            var matches = string.Equals(existing.DeviceId, deviceId, StringComparison.Ordinal)
-                && string.Equals(existing.Token, token, StringComparison.Ordinal);
+            var sameDevice = string.Equals(existing.DeviceId, deviceId, StringComparison.Ordinal);
+            if (sameDevice && string.IsNullOrEmpty(token))
+            {
+                Log.Info("hello reaccepted " + deviceId);
+                return (true, existing);
+            }
+            var matches = sameDevice && string.Equals(existing.Token, token, StringComparison.Ordinal);
             return matches ? (true, existing) : (false, null);
         }
     }

@@ -42,43 +42,81 @@ class Discovery(context: Context) {
         val socket = DatagramSocket(null)
         try {
             socket.reuseAddress = true
-            socket.broadcast = true
+            try {
+                socket.broadcast = true
+            } catch (_: Exception) {
+                // A blocked broadcast flag must not abort the scan.
+            }
             socket.soTimeout = 200
             try {
                 socket.bind(InetSocketAddress(UDP_PORT))
             } catch (_: Exception) {
                 socket.bind(InetSocketAddress(0))
             }
-            val probe = """{"v":1,"type":"probe"}""".toByteArray(Charsets.UTF_8)
-            fun send(address: InetAddress) {
-                socket.send(DatagramPacket(probe, probe.size, address, UDP_PORT))
-            }
-            send(InetAddress.getByName("255.255.255.255"))
-            send(intToIpv4(local.broadcast))
-            for (host in hosts(local)) {
-                try {
-                    send(host)
-                } catch (_: Exception) {
-                    // One unreachable address should not abort the sweep.
-                }
-            }
             val found = LinkedHashMap<String, FoundHost>()
-            val deadline = System.nanoTime() + 2_000_000_000L
-            val buffer = ByteArray(2048)
-            while (System.nanoTime() < deadline) {
-                val packet = DatagramPacket(buffer, buffer.size)
-                try {
-                    socket.receive(packet)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                }
-                val host = parse(packet) ?: continue
-                found[host.id] = host
-                if (wantedId != null && host.id == wantedId) break
+            val started = System.nanoTime()
+            val deadline = started + 2_000_000_000L
+            val passiveUntil = started + 500_000_000L
+            if (listen(socket, found, wantedId, passiveUntil)) {
+                return found.values.toList()
             }
+            val heardBeacon = if (wantedId == null) found.isNotEmpty() else found.containsKey(wantedId)
+            if (heardBeacon) return found.values.toList()
+            sendProbes(socket, local, deadline)
+            listen(socket, found, wantedId, deadline)
             return found.values.toList()
         } finally {
             socket.close()
+        }
+    }
+
+    private fun listen(
+        socket: DatagramSocket,
+        found: MutableMap<String, FoundHost>,
+        wantedId: String?,
+        untilNanos: Long,
+    ): Boolean {
+        val buffer = ByteArray(2048)
+        while (true) {
+            val remainingNs = untilNanos - System.nanoTime()
+            if (remainingNs <= 0L) return false
+            socket.soTimeout = (remainingNs / 1_000_000L).toInt().coerceIn(1, 200)
+            val packet = DatagramPacket(buffer, buffer.size)
+            try {
+                socket.receive(packet)
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (_: Exception) {
+                return false
+            }
+            val host = parse(packet) ?: continue
+            found[host.id] = host
+            if (wantedId != null && host.id == wantedId) return true
+        }
+    }
+
+    private fun sendProbes(socket: DatagramSocket, local: LocalV4, deadline: Long) {
+        val probe = """{"v":1,"type":"probe"}""".toByteArray(Charsets.UTF_8)
+        fun send(address: InetAddress) {
+            try {
+                socket.send(DatagramPacket(probe, probe.size, address, UDP_PORT))
+            } catch (_: Exception) {
+                // One unreachable address or a blocked broadcast must not abort the scan.
+            }
+        }
+        try {
+            send(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+            // Resolving or sending the global broadcast must not abort the scan.
+        }
+        try {
+            send(intToIpv4(local.broadcast))
+        } catch (_: Exception) {
+            // The subnet broadcast can be unreachable without ending the sweep.
+        }
+        for (host in hosts(local)) {
+            if (System.nanoTime() >= deadline) break
+            send(host)
         }
     }
 

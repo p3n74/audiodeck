@@ -39,9 +39,9 @@ There is no code and no PC user interface. The companion stores at most one trus
 
 1. The Pad generates its own `deviceId` (UUID) and keeps it.
 2. First WebSocket `hello` received while the companion has no pair is trusted. The companion generates a 32-byte token, hex-encoded, stores `deviceId` plus token, and returns both in `hello_ok`.
-3. Later `hello` messages must include that token and `deviceId`. Any other caller receives `hello_denied` and the socket is closed.
+3. Later `hello` messages must include that token and `deviceId`. Any other caller receives `hello_denied` and the socket is closed. A `hello` with the same `deviceId` and an empty `token` is the exception: the companion accepts it and `hello_ok` returns the existing token, because the pad is the same device and lost the race after clearing its token. A different `deviceId` is still denied.
 4. A new connection with the valid token replaces the previous socket. That is how the Pad reconnects.
-5. `forget` from the trusted Pad deletes the pair. The next `hello` can pair again.
+5. `forget` from the trusted Pad deletes the pair. The companion sends `forget_ok` and then closes the socket. The next `hello` can pair again.
 
 The companion keeps the pair in `%AppData%\AudioDeck\pair.json`, protected with DPAPI for the current user. Deleting that file is the manual reset when the Pad has lost its token.
 
@@ -84,9 +84,11 @@ Forget:
 {"v":1,"type":"forget"}
 ```
 
+The companion deletes the pair, sends `{"v":1,"type":"forget_ok"}`, and then closes the socket.
+
 ## Audio
 
-After `hello_ok`, and again whenever devices or sessions change, and at least once a second, the companion sends a snapshot:
+After `hello_ok`, again after a command changes audio, and about once a second when the snapshot JSON differs from the last payload sent on this socket, the companion sends a snapshot. An identical payload is not sent again; `ping` keeps an idle link alive.
 
 ```json
 {
@@ -97,18 +99,31 @@ After `hello_ok`, and again whenever devices or sessions change, and at least on
   ],
   "sessions": [
     {"id":"1234","name":"chrome","volume":80,"muted":false}
+  ],
+  "inputs": [
+    {"id":"{0.0.1.00000000}.{guid}","name":"Microphone","isDefault":true,"volume":70,"muted":false}
+  ],
+  "captures": [
+    {"id":"1234","name":"discord","volume":100,"muted":false}
   ]
 }
 ```
 
-`devices` are active playback endpoints. `isDefault` is the multimedia default. `sessions` is one row per process that has a non-expired session on any active playback device. `id` is the process id as a decimal string. Process id `0` is collapsed into one row with id `"0"` and name `"System"`. `volume` is an integer 0 through 100. `muted` is true when every session for that process is muted.
+`devices` are active playback endpoints. `isDefault` is the multimedia default. `sessions` is one row per process that has a non-expired session on any active playback device. `id` is the process id as a decimal string. Process id `0` is collapsed into one row with id `"0"` and name `"System"`. Every Discord process is collapsed into one row with id `"discord"`. `volume` is an integer 0 through 100. `muted` is true when every session for that process is muted.
+
+`inputs` are active capture endpoints. `volume` and `muted` on an input are the endpoint master level, not a per-app session. `captures` is one row per process that has a non-expired session on any active capture device, using the same id and mute rules as `sessions`.
 
 The Pad sends:
 
 ```json
-{"v":1,"type":"set_volume","sessionId":"1234","volume":40}
-{"v":1,"type":"set_mute","sessionId":"1234","muted":true}
+{"v":1,"type":"set_volume","sessionId":"1234","volume":40,"deviceId":"{0.0.0.00000000}.{guid}"}
+{"v":1,"type":"set_mute","sessionId":"1234","muted":true,"deviceId":"{0.0.0.00000000}.{guid}"}
 {"v":1,"type":"set_device","deviceId":"{0.0.0.00000000}.{guid}"}
+{"v":1,"type":"set_input","deviceId":"{0.0.1.00000000}.{guid}"}
+{"v":1,"type":"set_input_volume","deviceId":"{0.0.1.00000000}.{guid}","volume":40}
+{"v":1,"type":"set_input_mute","deviceId":"{0.0.1.00000000}.{guid}","muted":true}
+{"v":1,"type":"set_capture_volume","sessionId":"1234","volume":40}
+{"v":1,"type":"set_capture_mute","sessionId":"1234","muted":true}
 ```
 
-`set_volume` and `set_mute` apply to every WASAPI session belonging to that process. Levels may arrive faster than the snapshot; the companion applies them in order and the latest value wins. `set_device` makes that endpoint the console, multimedia, and communications default.
+`set_volume` and `set_mute` apply to that process on the playback endpoint in `deviceId`. Without `deviceId` they apply on every playback endpoint. `set_capture_volume` and `set_capture_mute` do the same for capture sessions. `set_input_volume` and `set_input_mute` set the capture endpoint itself. Levels may arrive faster than the snapshot; the companion applies them in order and the latest value wins. `set_device` makes that playback endpoint the console, multimedia, and communications default. `set_input` does the same for a capture endpoint.

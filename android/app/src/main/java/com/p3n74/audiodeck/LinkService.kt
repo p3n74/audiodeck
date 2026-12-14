@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,8 +28,10 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 class LinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,11 +46,19 @@ class LinkService : Service() {
     private lateinit var wifiLock: WifiManager.WifiLock
     private var loop: Job? = null
     private val socket = AtomicReference<WebSocket?>(null)
+    private val linkedSocket = AtomicReference<WebSocket?>(null)
     private val lastInbound = AtomicLong(0L)
+    private val linkGeneration = AtomicLong(0L)
+    private val forgetBusy = AtomicBoolean(false)
+    private val forgetWait = AtomicReference<CompletableDeferred<Unit>?>(null)
+    private val outbound = LinkedHashMap<String, String>()
+    private val outboundLock = Any()
     private var hostName = ""
     private var rttMs: Long? = null
     private var devices: List<OutputDevice> = emptyList()
     private var sessions: List<AppSession> = emptyList()
+    private var inputs: List<InputDevice> = emptyList()
+    private var captures: List<AppSession> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
@@ -64,14 +75,20 @@ class LinkService : Service() {
         wifiLock.acquire()
         DeckHub.choose = { host -> picks.trySend(host) }
         DeckHub.forget = { forget() }
-        DeckHub.setVolume = { id, volume -> sendVolume(id, volume) }
-        DeckHub.setMute = { id, muted -> sendMute(id, muted) }
+        DeckHub.setVolume = { id, volume, deviceId -> sendVolume(id, volume, deviceId) }
+        DeckHub.setMute = { id, muted, deviceId -> sendMute(id, muted, deviceId) }
         DeckHub.setDevice = { id -> sendDevice(id) }
+        DeckHub.setInput = { id -> sendInput(id) }
+        DeckHub.setInputVolume = { id, volume -> sendInputVolume(id, volume) }
+        DeckHub.setInputMute = { id, muted -> sendInputMute(id, muted) }
+        DeckHub.setCaptureVolume = { id, volume -> sendCaptureVolume(id, volume) }
+        DeckHub.setCaptureMute = { id, muted -> sendCaptureMute(id, muted) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground("Looking for your PC")
-        if (loop == null) {
+        val running = loop
+        if (running == null || !running.isActive) {
             loop = scope.launch { runLoop() }
         }
         return START_STICKY
@@ -82,11 +99,17 @@ class LinkService : Service() {
     override fun onDestroy() {
         loop?.cancel()
         socket.getAndSet(null)?.cancel()
+        linkedSocket.set(null)
         DeckHub.choose = {}
         DeckHub.forget = {}
-        DeckHub.setVolume = { _, _ -> }
-        DeckHub.setMute = { _, _ -> }
+        DeckHub.setVolume = { _, _, _ -> }
+        DeckHub.setMute = { _, _, _ -> }
         DeckHub.setDevice = {}
+        DeckHub.setInput = {}
+        DeckHub.setInputVolume = { _, _ -> }
+        DeckHub.setInputMute = { _, _ -> }
+        DeckHub.setCaptureVolume = { _, _ -> }
+        DeckHub.setCaptureMute = { _, _ -> }
         if (wakeLock.isHeld) wakeLock.release()
         if (wifiLock.isHeld) wifiLock.release()
         discovery.release()
@@ -95,64 +118,105 @@ class LinkService : Service() {
 
     private suspend fun runLoop() {
         while (scope.isActive) {
-            val pair = store.pair()
-            if (pair == null) {
-                publishScanning()
-                val hosts = discovery.scan()
-                DeckHub.ui.value = DeckUi.Choose(hosts, "")
-                val picked = withTimeoutOrNull(4_000) { picks.receive() } ?: continue
-                when (val end = connect(picked, token = null)) {
-                    is LinkEnd.Denied -> {
-                        drainPicks()
-                        DeckHub.ui.value = DeckUi.Choose(
-                            discovery.scan(),
-                            "This PC is paired to another tablet. Delete %AppData%\\AudioDeck\\pair.json on the PC, then tap it again.",
-                        )
-                        withTimeoutOrNull(30_000) { picks.receive() }?.let { retry ->
-                            connect(retry, token = null)
-                        }
-                    }
-                    LinkEnd.Dropped -> Unit
-                }
-            } else {
-                publishMixer("Reconnecting")
-                val host = discovery.find(pair.hostId)
-                if (host == null) {
-                    delay(1_000)
+            try {
+                if (forgetBusy.get()) {
+                    delay(150)
                     continue
                 }
-                when (connect(host, pair.token)) {
-                    is LinkEnd.Denied -> {
-                        store.clearPair()
-                        drainPicks()
+                val pair = store.pair()
+                if (pair == null) {
+                    publishScanning()
+                    val hosts = discovery.scan()
+                    DeckHub.ui.value = DeckUi.Choose(hosts, "")
+                    val picked = withTimeoutOrNull(4_000) { picks.receive() } ?: continue
+                    when (val end = connect(picked, token = null)) {
+                        is LinkEnd.Denied -> {
+                            drainPicks()
+                            DeckHub.ui.value = DeckUi.Choose(
+                                discovery.scan(),
+                                "This PC is paired to another tablet. Delete %AppData%\\AudioDeck\\pair.json on the PC, then tap it again.",
+                            )
+                            withTimeoutOrNull(30_000) { picks.receive() }?.let { retry ->
+                                connect(retry, token = null)
+                            }
+                        }
+                        LinkEnd.Dropped -> Unit
                     }
-                    LinkEnd.Dropped -> delay(500)
+                } else {
+                    publishMixer("Reconnecting")
+                    val host = discovery.find(pair.hostId)
+                    if (host == null) {
+                        delay(1_000)
+                        continue
+                    }
+                    val current = store.pair()
+                    if (current == null || current.hostId != pair.hostId) continue
+                    when (connect(host, current.token)) {
+                        is LinkEnd.Denied -> {
+                            store.clearPair()
+                            dropOutbound()
+                            drainPicks()
+                        }
+                        LinkEnd.Dropped -> if (store.pair() != null) delay(500)
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                delay(500)
             }
         }
     }
 
     private suspend fun connect(host: FoundHost, token: String?): LinkEnd {
+        if (forgetBusy.get()) return LinkEnd.Dropped
+        val generation = linkGeneration.get()
+        if (forgetBusy.get() || linkGeneration.get() != generation) return LinkEnd.Dropped
         val done = CompletableDeferred<LinkEnd>()
         val request = Request.Builder().url("ws://${host.ip}:${host.port}/link").build()
         lastInbound.set(System.currentTimeMillis())
         val opened = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (forgetBusy.get() || linkGeneration.get() != generation) {
+                    webSocket.close(1000, "forget")
+                    return
+                }
                 socket.set(webSocket)
                 lastInbound.set(System.currentTimeMillis())
+                val helloToken = if (token.isNullOrEmpty()) {
+                    ""
+                } else {
+                    val saved = store.pair()
+                    if (saved == null || forgetBusy.get() || linkGeneration.get() != generation) {
+                        if (socket.get() == webSocket) socket.compareAndSet(webSocket, null)
+                        webSocket.close(1000, "forget")
+                        return
+                    }
+                    saved.token
+                }
+                if (forgetBusy.get() || linkGeneration.get() != generation) {
+                    socket.compareAndSet(webSocket, null)
+                    webSocket.close(1000, "forget")
+                    return
+                }
                 val hello = JSONObject()
                     .put("v", 1)
                     .put("type", "hello")
                     .put("deviceId", store.deviceId())
-                    .put("token", token.orEmpty())
+                    .put("token", helloToken)
                     .put("hostId", host.id)
-                webSocket.send(hello.toString())
+                try {
+                    webSocket.send(hello.toString())
+                } catch (_: Exception) {
+                    webSocket.close(1000, "hello")
+                    return
+                }
                 scope.launch { keepAlive(webSocket) }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 lastInbound.set(System.currentTimeMillis())
-                handle(webSocket, text, host)
+                handle(webSocket, text, host, generation)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -169,25 +233,43 @@ class LinkService : Service() {
             }
 
             private fun finish(webSocket: WebSocket, end: LinkEnd) {
+                linkedSocket.compareAndSet(webSocket, null)
                 if (socket.compareAndSet(webSocket, null) || socket.get() == null) {
                     if (!done.isCompleted) done.complete(end)
                 }
             }
 
-            private fun handle(webSocket: WebSocket, text: String, found: FoundHost) {
+            private fun handle(webSocket: WebSocket, text: String, found: FoundHost, generation: Long) {
                 val json = try {
                     JSONObject(text)
                 } catch (_: Exception) {
                     return
                 }
-                when (json.optString("type")) {
+                val type = json.optString("type")
+                if (type == "forget_ok") {
+                    forgetWait.get()?.complete(Unit)
+                    return
+                }
+                if (linkGeneration.get() != generation) return
+                if (socket.get() != webSocket) return
+                when (type) {
                     "hello_ok" -> {
                         val savedToken = json.optString("token")
                         val hostId = json.optString("hostId").ifBlank { found.id }
-                        if (savedToken.isNotBlank()) store.save(hostId, savedToken)
-                        hostName = json.optString("name").ifBlank { found.name }
+                        val accept = synchronized(outboundLock) {
+                            if (forgetBusy.get() || linkGeneration.get() != generation || socket.get() != webSocket) {
+                                false
+                            } else {
+                                if (savedToken.isNotBlank()) store.save(hostId, savedToken)
+                                hostName = json.optString("name").ifBlank { found.name }
+                                linkedSocket.set(webSocket)
+                                true
+                            }
+                        }
+                        if (!accept) return
                         publishMixer("Linked")
                         startAsForeground("Linked to $hostName")
+                        flushOutbound()
                     }
                     "hello_denied" -> {
                         if (!done.isCompleted) done.complete(LinkEnd.Denied(json.optString("reason")))
@@ -198,28 +280,51 @@ class LinkService : Service() {
                             .put("v", 1)
                             .put("type", "pong")
                             .put("t", json.optLong("t"))
-                        webSocket.send(pong.toString())
+                        try {
+                            webSocket.send(pong.toString())
+                        } catch (_: Exception) {
+                            // Ping replies stay immediate and are not queued.
+                        }
                     }
                     "pong" -> {
                         val sent = json.optLong("t")
-                        if (sent > 0L) rttMs = (System.currentTimeMillis() - sent).coerceAtLeast(0L)
-                        publishMixer("Linked")
+                        if (sent <= 0L) return
+                        val measured = (System.currentTimeMillis() - sent).coerceAtLeast(0L)
+                        val previous = rttMs
+                        rttMs = measured
+                        if (linkedSocket.get() == webSocket &&
+                            (previous == null || abs(measured - previous) >= RTT_PUBLISH_DELTA_MS)
+                        ) {
+                            publishMixer("Linked")
+                        }
                     }
                     "state" -> {
-                        devices = readDevices(json)
-                        sessions = readSessions(json)
-                        publishMixer("Linked")
+                        val nextDevices = readDevices(json)
+                        val nextSessions = readSessions(json, "sessions")
+                        val nextInputs = readInputs(json)
+                        val nextCaptures = readSessions(json, "captures")
+                        val changed = nextDevices != devices ||
+                            nextSessions != sessions ||
+                            nextInputs != inputs ||
+                            nextCaptures != captures
+                        devices = nextDevices
+                        sessions = nextSessions
+                        inputs = nextInputs
+                        captures = nextCaptures
+                        if (changed) publishMixer("Linked")
                     }
                 }
             }
         })
-        socket.set(opened)
         return try {
             done.await()
         } finally {
             opened.cancel()
             if (socket.get() == opened) socket.set(null)
-            if (store.pair() != null) publishMixer("Reconnecting")
+            linkedSocket.compareAndSet(opened, null)
+            if (store.pair() != null && linkGeneration.get() == generation) {
+                publishMixer("Reconnecting")
+            }
         }
     }
 
@@ -238,48 +343,192 @@ class LinkService : Service() {
                 .put("v", 1)
                 .put("type", "ping")
                 .put("t", System.currentTimeMillis())
-            webSocket.send(ping.toString())
+            try {
+                webSocket.send(ping.toString())
+            } catch (_: Exception) {
+                return
+            }
         }
     }
 
     private fun forget() {
-        val frame = JSONObject().put("v", 1).put("type", "forget")
-        socket.get()?.send(frame.toString())
-        store.clearPair()
-        hostName = ""
-        devices = emptyList()
-        sessions = emptyList()
-        rttMs = null
-        socket.getAndSet(null)?.close(1000, "forget")
-        drainPicks()
+        if (!forgetBusy.compareAndSet(false, true)) return
+        scope.launch {
+            val waiter = CompletableDeferred<Unit>()
+            var ws: WebSocket? = null
+            try {
+                linkGeneration.incrementAndGet()
+                ws = synchronized(outboundLock) {
+                    linkedSocket.set(null)
+                    socket.get()
+                }
+                forgetWait.set(waiter)
+                val sent = try {
+                    ws != null && ws.send(JSONObject().put("v", 1).put("type", "forget").toString())
+                } catch (_: Exception) {
+                    false
+                }
+                if (sent) withTimeoutOrNull(700) { waiter.await() }
+            } finally {
+                forgetWait.compareAndSet(waiter, null)
+                val live = synchronized(outboundLock) {
+                    linkGeneration.incrementAndGet()
+                    store.clearPair()
+                    hostName = ""
+                    devices = emptyList()
+                    sessions = emptyList()
+                    inputs = emptyList()
+                    captures = emptyList()
+                    rttMs = null
+                    outbound.clear()
+                    linkedSocket.set(null)
+                    socket.getAndSet(null)
+                }
+                try {
+                    ws?.close(1000, "forget")
+                } catch (_: Exception) {
+                    // The local pair is already cleared.
+                }
+                if (live != null && live !== ws) {
+                    try {
+                        live.close(1000, "forget")
+                    } catch (_: Exception) {
+                        // The local pair is already cleared.
+                    }
+                }
+                drainPicks()
+                publishScanning()
+                forgetBusy.set(false)
+            }
+        }
     }
 
-    private fun sendVolume(id: String, volume: Int) {
-        val frame = JSONObject()
-            .put("v", 1)
-            .put("type", "set_volume")
-            .put("sessionId", id)
-            .put("volume", volume.coerceIn(0, 100))
-        socket.get()?.send(frame.toString())
+    private fun sendVolume(id: String, volume: Int, deviceId: String) {
+        enqueue(
+            "set_volume|$id|$deviceId",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_volume")
+                .put("sessionId", id)
+                .put("volume", volume.coerceIn(0, 100))
+                .put("deviceId", deviceId),
+        )
     }
 
-    private fun sendMute(id: String, muted: Boolean) {
-        val frame = JSONObject()
-            .put("v", 1)
-            .put("type", "set_mute")
-            .put("sessionId", id)
-            .put("muted", muted)
-        socket.get()?.send(frame.toString())
+    private fun sendMute(id: String, muted: Boolean, deviceId: String) {
+        enqueue(
+            "set_mute|$id|$deviceId",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_mute")
+                .put("sessionId", id)
+                .put("muted", muted)
+                .put("deviceId", deviceId),
+        )
     }
 
     private fun sendDevice(id: String) {
-        val frame = JSONObject()
-            .put("v", 1)
-            .put("type", "set_device")
-            .put("deviceId", id)
-        socket.get()?.send(frame.toString())
+        enqueue(
+            "set_device",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_device")
+                .put("deviceId", id),
+        )
         devices = devices.map { it.copy(isDefault = it.id == id) }
         publishMixer("Linked")
+    }
+
+    private fun sendInput(id: String) {
+        enqueue(
+            "set_input",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_input")
+                .put("deviceId", id),
+        )
+        inputs = inputs.map { it.copy(isDefault = it.id == id) }
+        publishMixer("Linked")
+    }
+
+    private fun sendInputVolume(id: String, volume: Int) {
+        enqueue(
+            "set_input_volume|$id",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_input_volume")
+                .put("deviceId", id)
+                .put("volume", volume.coerceIn(0, 100)),
+        )
+    }
+
+    private fun sendInputMute(id: String, muted: Boolean) {
+        enqueue(
+            "set_input_mute|$id",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_input_mute")
+                .put("deviceId", id)
+                .put("muted", muted),
+        )
+    }
+
+    private fun sendCaptureVolume(id: String, volume: Int) {
+        enqueue(
+            "set_capture_volume|$id",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_capture_volume")
+                .put("sessionId", id)
+                .put("volume", volume.coerceIn(0, 100)),
+        )
+    }
+
+    private fun sendCaptureMute(id: String, muted: Boolean) {
+        enqueue(
+            "set_capture_mute|$id",
+            JSONObject()
+                .put("v", 1)
+                .put("type", "set_capture_mute")
+                .put("sessionId", id)
+                .put("muted", muted),
+        )
+    }
+
+    private fun enqueue(key: String, frame: JSONObject) {
+        val text = frame.toString()
+        val linked = synchronized(outboundLock) {
+            if (forgetBusy.get()) return
+            outbound[key] = text
+            linkedSocket.get()
+        }
+        if (linked != null) flushOutbound()
+    }
+
+    private fun flushOutbound() {
+        repeat(8) {
+            val batch = synchronized(outboundLock) {
+                if (linkedSocket.get() == null || outbound.isEmpty()) return
+                outbound.map { it.key to it.value }
+            }
+            for ((key, text) in batch) {
+                val ws = linkedSocket.get()
+                val ok = try {
+                    ws != null && ws.send(text)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!ok) return
+                synchronized(outboundLock) {
+                    if (outbound[key] == text) outbound.remove(key)
+                }
+            }
+        }
+    }
+
+    private fun dropOutbound() {
+        synchronized(outboundLock) { outbound.clear() }
+        linkedSocket.set(null)
     }
 
     private fun publishScanning() {
@@ -296,6 +545,8 @@ class LinkService : Service() {
             rttMs = rttMs,
             devices = devices,
             sessions = sessions,
+            inputs = inputs,
+            captures = captures,
         )
     }
 
@@ -337,8 +588,28 @@ class LinkService : Service() {
         }
     }
 
-    private fun readSessions(json: JSONObject): List<AppSession> {
-        val array = json.optJSONArray("sessions") ?: return emptyList()
+    private fun readInputs(json: JSONObject): List<InputDevice> {
+        val array = json.optJSONArray("inputs") ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val id = item.optString("id")
+                if (id.isBlank()) continue
+                add(
+                    InputDevice(
+                        id = id,
+                        name = item.optString("name").ifBlank { "Microphone" },
+                        isDefault = item.optBoolean("isDefault"),
+                        volume = item.optInt("volume").coerceIn(0, 100),
+                        muted = item.optBoolean("muted"),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun readSessions(json: JSONObject, key: String): List<AppSession> {
+        val array = json.optJSONArray(key) ?: return emptyList()
         return buildList {
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
@@ -364,5 +635,6 @@ class LinkService : Service() {
     companion object {
         private const val CHANNEL = "audiodeck-link"
         private const val NOTIFICATION_ID = 7
+        private const val RTT_PUBLISH_DELTA_MS = 20L
     }
 }
