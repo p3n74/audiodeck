@@ -1,0 +1,11 @@
+companion/bin/
+companion/obj/
+companion/.vs/
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/
+android/captures/
+*.apk
+*.aab
+.DS_Store
